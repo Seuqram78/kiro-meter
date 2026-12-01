@@ -64,6 +64,8 @@ _DECORATIVE_TOKENS = (
     "STYLE_NEAR",
     "_SHARE_STYLE",
     "_SORT_COLUMN_STYLE",
+    "_LEAVE_STYLE",
+    "_KEY_STYLE",
 )
 
 

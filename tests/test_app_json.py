@@ -98,3 +98,11 @@ def test_today_flagged_is_surfaced() -> None:
     )
     data = _as_dict(snap)
     assert data["today"]["flagged"] is True
+
+
+def test_pace_json_names_the_absence_reason() -> None:
+    """absent_today is null on a working day and names the reason otherwise."""
+    assert _as_dict(_full_snapshot())["pace"]["absent_today"] is None
+    pace = replace(pace_info(), non_working_today=True, absent_today="holiday")
+    snap = Snapshot(db_snapshot(), account_info(), "ok", pace, _NOW)
+    assert _as_dict(snap)["pace"]["absent_today"] == "holiday"

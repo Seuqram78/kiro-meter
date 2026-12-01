@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import readchar
 
 from kiro_meter.db import FULL_NESTING
-from kiro_meter.interaction import LiveState, apply_key, normalize
+from kiro_meter.interaction import (
+    LiveState,
+    apply_key,
+    leave_toggle_target,
+    normalize,
+)
 
 _STARTING_NESTING = 3
 _STARTING_SCROLL = 5
@@ -156,3 +163,53 @@ def test_nesting_keys_reset_scroll_to_the_first_row() -> None:
         readchar.key.RIGHT,
     )
     assert (left.scroll, right.scroll) == (0, 0)
+
+
+_TODAY = date(2026, 1, 31)
+
+
+def test_v_opens_the_leave_panel_on_today() -> None:
+    """V puts the leave cursor on today."""
+    state = apply_key(LiveState(), "v", today=_TODAY)
+    assert state.leave_cursor == _TODAY
+
+
+def test_v_without_today_does_nothing() -> None:
+    """Without a date to anchor on, the panel stays closed."""
+    assert apply_key(LiveState(), "v").leave_cursor is None
+
+
+def test_leave_panel_arrows_move_by_day_and_week() -> None:
+    """Left/right move one day, up/down one week."""
+    state = LiveState(leave_cursor=_TODAY)
+    assert apply_key(state, readchar.key.LEFT).leave_cursor == date(2026, 1, 30)
+    assert apply_key(state, readchar.key.DOWN).leave_cursor == date(2026, 2, 7)
+    assert apply_key(state, readchar.key.UP).leave_cursor == date(2026, 1, 24)
+
+
+def test_leave_panel_brackets_change_month_and_clamp_the_day() -> None:
+    """] from Jan 31 lands on Feb 28; [ from Jan wraps to the previous December."""
+    state = LiveState(leave_cursor=_TODAY)
+    assert apply_key(state, "]").leave_cursor == date(2026, 2, 28)
+    assert apply_key(state, "[").leave_cursor == date(2025, 12, 31)
+
+
+def test_leave_panel_closes_on_v_or_escape() -> None:
+    """V and Esc both close the panel."""
+    state = LiveState(leave_cursor=_TODAY)
+    assert apply_key(state, "v").leave_cursor is None
+    assert apply_key(state, readchar.key.ESC).leave_cursor is None
+
+
+def test_leave_panel_captures_main_view_keys_but_still_quits() -> None:
+    """While open, s does not re-sort, but q still quits."""
+    state = LiveState(leave_cursor=_TODAY)
+    assert apply_key(state, "s").sort == state.sort
+    assert apply_key(state, "q").quit
+
+
+def test_space_targets_the_cursor_only_while_open() -> None:
+    """Space picks the cursor date in the panel and nothing outside it."""
+    assert leave_toggle_target(LiveState(leave_cursor=_TODAY), " ") == _TODAY
+    assert leave_toggle_target(LiveState(leave_cursor=_TODAY), "x") is None
+    assert leave_toggle_target(LiveState(), " ") is None

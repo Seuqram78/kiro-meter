@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from kiro_meter.absence import LEAVE_PATH
 from kiro_meter.app import RunContext, run_live, run_once
 from kiro_meter.baseline import DEFAULT_STATE_DB_PATH
 from kiro_meter.config import (
@@ -56,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             tz=tz,
             holidays=holidays,
             state_db_path=DEFAULT_STATE_DB_PATH,
+            leave_path=LEAVE_PATH,
         )
         if args.report:
             return run_report(cfg, ctx, now=datetime.now(UTC))

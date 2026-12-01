@@ -15,13 +15,17 @@ from rich.text import Text
 from kiro_meter.db import FULL_NESTING, merge_models
 
 if TYPE_CHECKING:
+    from datetime import date
+
     from rich.console import RenderableType
 
     from kiro_meter.interaction import LiveState, TableSort
     from kiro_meter.models import (
         AccountInfo,
         AppConfig,
+        DayKind,
         DbSnapshot,
+        LeaveMonth,
         PaceInfo,
         Snapshot,
         UsageRow,
@@ -85,6 +89,28 @@ _EVEN_FILL_STYLE = ""
 # light theme.
 _SHARE_STYLE = "cyan"
 _SORT_COLUMN_STYLE = "cyan bold"
+# Leave days in the calendar panel: cyan for the scan, but always paired with
+# an ``L`` mark so the hue is never the only carrier (as the gate requires).
+_LEAVE_STYLE = "cyan bold"
+_KEY_STYLE = "bold cyan"
+_WEEKDAY_HEADERS = ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
+_DAYS_PER_WEEK = len(_WEEKDAY_HEADERS)
+_DAY_MARK: dict[str, str] = {"work": " ", "weekend": " ", "holiday": "H", "leave": "L"}
+_DAY_STYLE: dict[str, str] = {
+    "work": "",
+    "weekend": _TRACK_STYLE,
+    "holiday": STYLE_MUTED,
+    "leave": _LEAVE_STYLE,
+}
+_ABSENT_LABEL = {"holiday": "public holiday", "leave": "on leave"}
+_LEAVE_DISABLED_NOTE = (
+    "Leave only applies to working-day pacing - run with --reconfigure to enable it."
+)
+# Keys while the leave panel is open, replacing the main view's bindings.
+_LEAVE_KEY_GROUPS: tuple[tuple[tuple[str, str], ...], ...] = (
+    (("←→↑↓", "move"), ("[ ]", "month"), ("space", "toggle leave")),
+    (("v/esc", "close"), ("q", "quit")),
+)
 _LOGIN_HINT = "Kiro session expired - run kiro-cli (or kiro-cli user login) to refresh."
 # Key bindings grouped by purpose - navigation, view, exit - so the eye scans
 # three short clusters rather than one undifferentiated run of eight bindings
@@ -104,6 +130,7 @@ _KEY_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("s", "sort"),
             ("m", "model"),
             ("l", "local"),
+            ("v", "leave"),
         ),
     ),
     (
@@ -173,13 +200,19 @@ def render_snapshot(
     official: list[RenderableType] = [_account_section(snap)]
     budget_groups = _budget_section(snap) if show_local else []
     table_group, row_window = _table_section(snap, ui) if show_local else ([], None)
+    if snap.leave_month is not None:
+        table_group, row_window = _leave_calendar(snap.leave_month), None
 
     footer: list[RenderableType] = []
     if frame is not None:
         lf = live_footer if live_footer is not None else LiveFooterState()
         footer.append(_footer(snap, frame, lf))
     if ui is not None:
-        footer.append(_key_hints(ui, row_window))
+        footer.append(
+            _leave_key_hints()
+            if ui.leave_cursor is not None
+            else _key_hints(ui, row_window)
+        )
 
     body = _stack([official, *budget_groups, table_group, footer])
     return Panel(
@@ -322,6 +355,60 @@ def _append_key_group(
             text.append(f" ({_BREAKDOWN_LABEL[ui.by_model]})", style=STYLE_MUTED)
 
 
+def _leave_key_hints() -> RenderableType:
+    """Render the bindings that drive the open leave calendar."""
+    text = Text("leave calendar", style=STYLE_MUTED)
+    for bindings in _LEAVE_KEY_GROUPS:
+        text.append("  │  ", style=STYLE_MUTED)
+        for i, (key, label) in enumerate(bindings):
+            if i:
+                text.append(" ")
+            # The month keys are brackets themselves; wrapping them again
+            # would read as "[[ ]]".
+            shown = key if key.startswith("[") else f"[{key}]"
+            text.append(shown, style=_KEY_STYLE)
+            text.append(f" {label}", style=STYLE_MUTED)
+    return text
+
+
+def _leave_calendar(month: LeaveMonth) -> list[RenderableType]:
+    """Render one month as a Monday-first grid of days marked by kind.
+
+    Leave and holidays carry an ``L``/``H`` mark beside the day number, so
+    the meaning survives without colour; today is underlined and the cursor
+    is drawn in reverse video.
+    """
+    title = Text(f"Leave  {month.cursor:%B %Y}", style=STYLE_VALUE)
+    if not month.enabled:
+        return [title, Text(f"      {_LEAVE_DISABLED_NOTE}", style=STYLE_MUTED)]
+    grid = Table(box=None, show_header=True, pad_edge=False, padding=(0, 1))
+    for header in _WEEKDAY_HEADERS:
+        grid.add_column(header, justify="right", header_style=STYLE_MUTED)
+    lead = month.days[0][0].weekday() if month.days else 0
+    cells = [Text("")] * lead + [
+        _day_cell(day, kind, month) for day, kind in month.days
+    ]
+    cells += [Text("")] * (-len(cells) % _DAYS_PER_WEEK)
+    for start in range(0, len(cells), _DAYS_PER_WEEK):
+        grid.add_row(*cells[start : start + _DAYS_PER_WEEK])
+    leave_days = sum(1 for _day, kind in month.days if kind == "leave")
+    legend = Text(
+        f"L leave ({leave_days} this month)  ·  H holiday  ·  today underlined",
+        style=STYLE_MUTED,
+    )
+    return [title, grid, legend]
+
+
+def _day_cell(day: date, kind: DayKind, month: LeaveMonth) -> Text:
+    """One calendar cell: the day number, its mark, and today/cursor styling."""
+    styles = [_DAY_STYLE[kind]]
+    if day == month.today:
+        styles.append("underline")
+    if day == month.cursor:
+        styles.append("reverse")
+    return Text(f"{day.day:>2}{_DAY_MARK[kind]}", style=" ".join(filter(None, styles)))
+
+
 def _stack(groups: list[list[RenderableType]]) -> RenderableType:
     """Join non-empty groups vertically, separated by a blank line."""
     rendered: list[RenderableType] = []
@@ -454,8 +541,14 @@ def _today_line(
     """
     source = "official" if pace is not None else "local"
     flag = "  ⚠ local sum exceeds API total" if today_flagged else ""
+    absent = (
+        f"  ·  {_ABSENT_LABEL[pace.absent_today]}"
+        if pace is not None and pace.absent_today is not None
+        else ""
+    )
     head = Text(
-        f"Today  {db.today_credits:.2f} cr  ({db.today_turns} turns, {source}){flag}"
+        f"Today  {db.today_credits:.2f} cr  ({db.today_turns} turns, {source})"
+        f"{absent}{flag}"
     )
     if pace is None or pace.allowance_per_day is None:
         return head

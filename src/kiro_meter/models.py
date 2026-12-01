@@ -6,13 +6,19 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from datetime import date, datetime
 
 AccountStatus = Literal["ok", "needs_login", "disabled", "error"]
 """Outcome of trying to obtain the official account limit."""
 
 PaceMode = Literal["calendar", "workday"]
 """Whether pacing counts every calendar day or only working days."""
+
+AbsenceKind = Literal["holiday", "leave"]
+"""Why a weekday is an absent (non-working) day."""
+
+DayKind = Literal["work", "weekend", "holiday", "leave"]
+"""How one calendar date is classified for workday pacing."""
 
 
 @dataclass(frozen=True)
@@ -85,6 +91,21 @@ class PaceInfo:
     projection_runout: datetime | None
     non_working_today: bool
     holidays_available: bool
+    absent_today: AbsenceKind | None = None
+    """Why today is an absent weekday, or None on a working day or weekend."""
+
+
+@dataclass(frozen=True)
+class LeaveMonth:
+    """One month of the in-app leave calendar, classified for rendering."""
+
+    cursor: date
+    """The selected date; its month is the one displayed."""
+    today: date
+    days: tuple[tuple[date, DayKind], ...]
+    """Every date of the cursor's month with its classification."""
+    enabled: bool = True
+    """False in calendar pacing mode, where leave has no effect."""
 
 
 @dataclass(frozen=True)
@@ -110,3 +131,5 @@ class Snapshot:
     generated_at: datetime
     today_flagged: bool = False
     """Whether the local session-file sum for today exceeds the API-baseline diff."""
+    leave_month: LeaveMonth | None = None
+    """The leave calendar to draw while the live view's leave panel is open."""

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from kiro_meter.absence import AbsenceCalendar
 from kiro_meter.models import AccountInfo, AppConfig, DbSnapshot
 from kiro_meter.pace import NagerHolidayProvider, PaceExtras, compute_pace
 
@@ -257,16 +258,17 @@ def test_workday_mode_uses_local_date_not_utc_date(tmp_path: Path) -> None:
     now = datetime(2026, 7, 17, 20, 0, tzinfo=UTC)
     cfg = AppConfig(workdays=True, country="AU", region="WA")
     account = _account(14.0, 50.0)
+    absences = AbsenceCalendar(provider, "AU", "WA")
 
     utc_pace = compute_pace(
-        account, _db(1.0), cfg, now=now, extras=PaceExtras(holidays=provider)
+        account, _db(1.0), cfg, now=now, extras=PaceExtras(absences=absences)
     )
     perth_pace = compute_pace(
         account,
         _db(1.0),
         cfg,
         now=now,
-        extras=PaceExtras(holidays=provider, tz=ZoneInfo("Australia/Perth")),
+        extras=PaceExtras(absences=absences, tz=ZoneInfo("Australia/Perth")),
     )
 
     assert utc_pace.non_working_today is False  # Friday in UTC
@@ -287,6 +289,6 @@ def test_workday_mode_sets_mode_and_uses_provider(tmp_path: Path) -> None:
         _db(1.0),
         cfg,
         now=_NOW,
-        extras=PaceExtras(holidays=provider),
+        extras=PaceExtras(absences=AbsenceCalendar(provider, "US", None)),
     )
     assert pace.mode == "workday"

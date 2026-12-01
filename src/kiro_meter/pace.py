@@ -16,7 +16,14 @@ if TYPE_CHECKING:
     from datetime import datetime, tzinfo
     from pathlib import Path
 
-    from kiro_meter.models import AccountInfo, AppConfig, DbSnapshot, PaceMode
+    from kiro_meter.absence import AbsenceCalendar
+    from kiro_meter.models import (
+        AbsenceKind,
+        AccountInfo,
+        AppConfig,
+        DbSnapshot,
+        PaceMode,
+    )
 
 _MONTHS_PER_YEAR = 12
 _FIRST_WEEKEND_DAY = 5
@@ -147,7 +154,9 @@ class PaceExtras:
     are naturally paired as "extra context the caller may or may not have."
     """
 
-    holidays: HolidayProvider | None = None
+    absences: AbsenceCalendar | None = None
+    """Absent days (holidays and leave) for workday pacing; without it,
+    pacing falls back to calendar days."""
     today_baseline: float | None = None
     """The official `used` figure captured at the first run of the local day
     (see `kiro_meter.baseline`). Feeds `since_day_start_per_day`; that field
@@ -188,7 +197,7 @@ def compute_pace(
         The computed pacing figures. In calendar mode denominators are calendar
         days; in workday mode they are working days.
     """
-    holidays = extras.holidays
+    absences = extras.absences
     remaining = max(account.limit - account.used, 0.0)
     cycle_start = billing_cycle_start(account.next_reset)
     today_date = now.astimezone(extras.tz).date()
@@ -196,15 +205,16 @@ def compute_pace(
     reset_date = account.next_reset.astimezone(extras.tz).date()
 
     mode: PaceMode
-    if cfg.workdays and holidays is not None:
+    absent_today: AbsenceKind | None = None
+    if cfg.workdays and absences is not None:
         mode = "workday"
         cycle_len, days_until, non_working, available = _workday_spans(
-            cfg,
-            holidays,
+            absences,
             today=today_date,
             cycle_start=cycle_start_date,
             reset=reset_date,
         )
+        absent_today = absences.absence(today_date)
     else:
         mode = "calendar"
         cycle_len, days_until = _calendar_spans(
@@ -248,6 +258,7 @@ def compute_pace(
         projection_runout=runout,
         non_working_today=non_working,
         holidays_available=available,
+        absent_today=absent_today,
     )
 
 
@@ -334,8 +345,7 @@ def _today_budget(
 
 
 def _workday_spans(
-    cfg: AppConfig,
-    holidays: HolidayProvider,
+    absences: AbsenceCalendar,
     *,
     today: date,
     cycle_start: date,
@@ -344,45 +354,24 @@ def _workday_spans(
     """Return (working days in cycle, working days until reset, non_working, available).
 
     `today`/`cycle_start`/`reset` must already be calendar dates in the
-    user's own timezone (see `compute_pace`) - public holidays and "today"
-    are local-calendar-date concepts, not UTC, so converting instants with
-    `.astimezone(tz)` before calling this is what keeps a user east of UTC
-    from getting "today" (and the whole working-day count) shifted back by
+    user's own timezone (see `compute_pace`) - public holidays, leave and
+    "today" are local-calendar-date concepts, not UTC, so converting instants
+    with `.astimezone(tz)` before calling this is what keeps a user east of
+    UTC from getting "today" (and the whole working-day count) shifted back by
     up to a day.
 
-    Falls back to a weekends-only count if holidays cannot be fetched.
+    Absent days (holidays and leave) are excluded; if holidays cannot be
+    fetched, only weekends and leave are, and `available` is False.
     """
-    country = cfg.country or ""
-    try:
-        cycle_len = holidays.working_days_between(
-            cycle_start, reset, country=country, region=cfg.region
-        )
-        until = holidays.working_days_between(
-            today, reset, country=country, region=cfg.region
-        )
-        non_working = (
-            holidays.working_days_between(
-                today, today + _ONE_DAY, country=country, region=cfg.region
-            )
-            == 0
-        )
-    except HolidayUnavailableError:
-        cycle_len = _weekdays_between(cycle_start, reset)
-        until = _weekdays_between(today, reset)
-        non_working = today.weekday() >= _FIRST_WEEKEND_DAY
-        return cycle_len, until, non_working, False
-    return cycle_len, until, non_working, True
-
-
-def _weekdays_between(start: date, end: date) -> int:
-    """Count Monday to Friday days in ``[start, end)``."""
-    count = 0
-    day = start
-    while day < end:
-        if day.weekday() < _FIRST_WEEKEND_DAY:
-            count += 1
-        day += _ONE_DAY
-    return count
+    cycle = absences.count_working_days(cycle_start, reset)
+    until = absences.count_working_days(today, reset)
+    today_count = absences.count_working_days(today, today + _ONE_DAY)
+    available = (
+        cycle.holidays_available
+        and until.holidays_available
+        and today_count.holidays_available
+    )
+    return cycle.days, until.days, today_count.days == 0, available
 
 
 def _parse_holidays(payload: list[dict[str, object]]) -> tuple[Holiday, ...]:

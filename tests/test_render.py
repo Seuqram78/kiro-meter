@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from rich.console import Console
 
 from kiro_meter.interaction import LiveState
-from kiro_meter.models import AppConfig, DbSnapshot, Snapshot, UsageRow
+from kiro_meter.models import AppConfig, DbSnapshot, LeaveMonth, Snapshot, UsageRow
 
 if TYPE_CHECKING:
     from rich.table import Table
@@ -32,6 +32,7 @@ from tests.conftest import pace_info as _pace
 
 _NOW = datetime(2026, 7, 28, 12, 0, tzinfo=UTC)
 _CONSOLE_WIDTH = 80
+_FIRST_WEEKEND_DAY = 5
 
 
 def _render(snap: Snapshot) -> str:
@@ -743,3 +744,63 @@ def test_folder_cell_bare_folder_is_tagged_at_depth_one() -> None:
     """A folder with a single segment (session-id fallback) is tagged [1]name/."""
     cell = _folder_cell("bare-id", "")
     assert cell.plain == "[1] bare-id/"
+
+
+_LEAVE_DAY = date(2026, 7, 21)
+_WIDE_CONSOLE = 160
+
+
+def _render_live(snap: Snapshot, ui: LiveState) -> str:
+    console = Console(width=_WIDE_CONSOLE, record=True)
+    console.print(render_snapshot(snap, AppConfig(workdays=True), frame=0, ui=ui))
+    return console.export_text()
+
+
+def _july(*, enabled: bool = True) -> LeaveMonth:
+    first = date(2026, 7, 1)
+    days = tuple(
+        (
+            day,
+            "weekend"
+            if day.weekday() >= _FIRST_WEEKEND_DAY
+            else "leave"
+            if day == _LEAVE_DAY
+            else "work",
+        )
+        for day in (first + timedelta(days=offset) for offset in range(31))
+    )
+    return LeaveMonth(_LEAVE_DAY, _LEAVE_DAY, days if enabled else (), enabled=enabled)
+
+
+def test_leave_panel_replaces_the_table_with_a_marked_calendar() -> None:
+    """An open panel draws the month, marks leave with L, and lists its keys."""
+    snap = Snapshot(_db(), _account(), "ok", _pace(), _NOW, leave_month=_july())
+    text = _render_live(snap, LiveState(leave_cursor=_LEAVE_DAY))
+    assert "Leave  July 2026" in text
+    assert "21L" in text
+    assert "L leave (1 this month)" in text
+    assert "[space] toggle leave" in text
+    assert "[ ] month" in text
+    assert "[[" not in text
+    assert "proj-a" not in text
+
+
+def test_leave_panel_explains_calendar_mode() -> None:
+    """In calendar pacing the panel shows a note instead of a grid."""
+    month = _july(enabled=False)
+    snap = Snapshot(_db(), _account(), "ok", _pace(), _NOW, leave_month=month)
+    text = _render_live(snap, LiveState(leave_cursor=_LEAVE_DAY))
+    assert "Leave only applies to working-day pacing" in text
+
+
+def test_main_key_hints_offer_the_leave_panel() -> None:
+    """The view key group advertises [v] leave."""
+    snap = Snapshot(_db(), _account(), "ok", _pace(), _NOW)
+    assert "[v] leave" in _render_live(snap, LiveState())
+
+
+def test_today_line_names_an_absent_day() -> None:
+    """A leave day today is named on the Today line."""
+    pace = replace(_pace(), non_working_today=True, absent_today="leave")
+    snap = Snapshot(_db(), _account(), "ok", pace, _NOW)
+    assert "on leave" in _render(snap)

@@ -148,6 +148,30 @@ are absent. The report does not measure productivity or investment returns.
 | `20` | Indeterminate — no official limit available. |
 | `30` | Error fetching the official limit. |
 
+### Leave (absent days)
+
+With working-day pacing, weekdays you don't work are **absent days**. They
+come from two sources: public holidays (from your configured country/region)
+and **leave** that you mark yourself. Pacing leaves absent days out whatever
+their source, so a week of leave raises your allowance on the days you do
+work. The Today line names the reason on an absent day (`public holiday` or
+`on leave`).
+
+Press `v` in the live view to open the leave calendar:
+
+| Key | Effect |
+|-----|--------|
+| `←` `→` | Move one day |
+| `↑` `↓` | Move one week |
+| `[` `]` | Previous / next month |
+| `space` | Toggle leave on the selected day (weekends and holidays can't be toggled) |
+| `v` / `esc` | Close the calendar |
+
+Each toggle is saved to `~/.kiro-meter/leave.toml` right away, and pacing
+updates on the next frame. Leave has no effect in calendar pacing mode and
+**does not affect the license usage report**, which still excludes only
+weekends and public holidays.
+
 ### JSON schema (`--json`)
 
 `--json` prints the full snapshot as one compact line — full parity with what the
@@ -185,7 +209,8 @@ Pretty-printed here for readability:
     "today_fraction": 0.15,
     "projection_runout": null,
     "non_working_today": false,
-    "holidays_available": true
+    "holidays_available": true,
+    "absent_today": null
   },
   "usage": {
     "scope": "this cycle",
@@ -221,6 +246,9 @@ Pretty-printed here for readability:
 | `pace.today_budget` | number or `null` | **Today's actual ceiling**: what was still available at the start of today spread over today and every whole day left (`(limit − this morning's baseline) / days left including today`). Unlike `allowance_per_day` this counts banked slack, so an underspent cycle raises it. Frozen to this morning's baseline so it holds still all day; falls back to the live `used` total before the day's first baseline exists. `null` on the last day of the cycle. |
 | `pace.days_gone` / `.days_forecast` | integer | Whole days fully completed before today, and whole days remaining after today until reset (today itself is neither — it's the in-progress day). `days_forecast` is the denominator `if_done_today_per_day` uses. Every day count in `pace` is a whole number — none of these are fractional. |
 | `pace.projection_runout` | string (ISO-8601) or `null` | Projected credit-exhaustion date, if trending over. |
+| `pace.non_working_today` | boolean | `true` when today is not a working day in workday mode (weekend, public holiday, or leave). |
+| `pace.holidays_available` | boolean | `false` when public holidays could not be fetched; working days then exclude only weekends and leave. |
+| `pace.absent_today` | string or `null` | Why today is an absent weekday in workday mode: `holiday` or `leave`; `null` otherwise. |
 | `usage` | object or `null` | `null` when there's no local spend data yet. |
 | `usage.scope` | string | `"this cycle"` when `account` is present, else `"recent"`. |
 | `usage.by_folder_model` | array of `[folder, model, turns, credits]` | One row per folder/model pair, all of them (not truncated). Array-of-arrays rather than objects to avoid repeating 4 key names per row — cheaper in tokens for a script or AI agent parsing many rows. Field order is fixed as documented here. |

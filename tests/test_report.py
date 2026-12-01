@@ -13,6 +13,7 @@ import pytest
 from pypdf import PdfReader
 
 from kiro_meter import cli
+from kiro_meter.absence import save_leave
 from kiro_meter.app import RunContext
 from kiro_meter.db import load_conversations
 from kiro_meter.models import AppConfig, ConversationRow
@@ -348,6 +349,37 @@ def test_current_month_survives_missing_token_store(
     text = _pdf_text(files[0].read_bytes())
     assert "Official account lookup failed" in text
     assert "2.00 credits" in text
+
+
+def test_report_ignores_leave(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_sessions: Callable[[list[ConversationSpec]], Path],
+) -> None:
+    """Leave only affects dashboard pacing: a leave day keeps its report credits."""
+    sessions = make_sessions(
+        [
+            ("one", "/p", "model", 2, int(_NOW.timestamp() * _MS)),
+        ]
+    )
+    leave_path = tmp_path / "leave.toml"
+    save_leave(frozenset({_NOW.date()}), leave_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda *_args: "1")
+    with httpx.Client() as client:
+        ctx = RunContext(
+            db_path=tmp_path / "missing.sqlite3",
+            sessions_dir=sessions,
+            client=client,
+            tz=UTC,
+            holidays=_ReportHolidays(set()),
+            state_db_path=tmp_path / "state.sqlite3",
+            leave_path=leave_path,
+        )
+        assert run_report(AppConfig(country="AU"), ctx, now=_NOW) == 0
+    text = _pdf_text(next(tmp_path.glob("*.pdf")).read_bytes())
+    assert "2.00 credits" in text
+    assert "leave" not in text.lower()
 
 
 @pytest.mark.parametrize("flag", ["--once", "--json", "--reconfigure"])

@@ -15,6 +15,7 @@ import readchar
 from rich.console import Console
 from rich.live import Live
 
+from kiro_meter.absence import AbsenceCalendar, load_leave, save_leave, toggled
 from kiro_meter.account import (
     NeedsLoginError,
     fetch_account_info,
@@ -28,8 +29,13 @@ from kiro_meter.db import (
     load_conversations,
     max_displayed_folder_depth,
 )
-from kiro_meter.interaction import LiveState, apply_key, normalize
-from kiro_meter.models import Snapshot
+from kiro_meter.interaction import (
+    LiveState,
+    apply_key,
+    leave_toggle_target,
+    normalize,
+)
+from kiro_meter.models import LeaveMonth, Snapshot
 from kiro_meter.pace import PaceExtras, billing_cycle_start, compute_pace
 from kiro_meter.render import LiveFooterState, render_snapshot
 
@@ -40,7 +46,7 @@ except ImportError:  # Windows has no termios
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from datetime import datetime, tzinfo
+    from datetime import date, datetime, tzinfo
     from pathlib import Path
 
     from kiro_meter.models import (
@@ -73,6 +79,48 @@ class RunContext:
     tz: tzinfo
     holidays: HolidayProvider | None
     state_db_path: Path
+    leave_path: Path | None = None
+    """Where leave days are saved; None keeps leave empty and unsaved."""
+
+
+def absence_calendar(
+    cfg: AppConfig, ctx: RunContext, leave: frozenset[date]
+) -> AbsenceCalendar | None:
+    """Merge holidays and leave for workday pacing, or None in calendar mode."""
+    if not cfg.workdays or ctx.holidays is None:
+        return None
+    return AbsenceCalendar(ctx.holidays, cfg.country or "", cfg.region, leave)
+
+
+@dataclass
+class LeaveSession:
+    """Leave dates being edited in the live view, saved on every toggle."""
+
+    cfg: AppConfig
+    ctx: RunContext
+    leave: frozenset[date]
+
+    def absences(self) -> AbsenceCalendar | None:
+        """The absence calendar for the current leave dates."""
+        return absence_calendar(self.cfg, self.ctx, self.leave)
+
+    def toggle(self, day: date) -> None:
+        """Flip ``day`` as leave; weekends and holidays cannot be toggled."""
+        absences = self.absences()
+        if absences is None or absences.day_kind(day) not in {"work", "leave"}:
+            return
+        self.leave = toggled(self.leave, day)
+        if self.ctx.leave_path is not None:
+            save_leave(self.leave, self.ctx.leave_path)
+
+    def month(self, cursor: date | None, today: date) -> LeaveMonth | None:
+        """The calendar month to draw for an open panel, or None when closed."""
+        if cursor is None:
+            return None
+        absences = self.absences()
+        if absences is None:
+            return LeaveMonth(cursor, today, (), enabled=False)
+        return LeaveMonth(cursor, today, absences.month(cursor))
 
 
 def resolve_account(
@@ -142,7 +190,9 @@ def build_snapshot(
             cfg,
             now=now,
             extras=PaceExtras(
-                holidays=ctx.holidays, today_baseline=baseline, tz=ctx.tz
+                absences=absence_calendar(cfg, ctx, load_leave(ctx.leave_path)),
+                today_baseline=baseline,
+                tz=ctx.tz,
             ),
         )
         if account is not None
@@ -187,6 +237,7 @@ def run_live(
     refreshing = False
     frame = 0
     ui = LiveState()
+    leave = LeaveSession(cfg, ctx, load_leave(ctx.leave_path))
     key_queue: queue.Queue[str] = queue.Queue()
     stop_reading = threading.Event()
     reader = threading.Thread(
@@ -205,22 +256,15 @@ def run_live(
 
                     if _due(last_refresh, monotonic, cfg.refresh_seconds):
                         refreshing = True
-                        account, status = resolve_account(cfg, ctx, now=now)
-                        rows = load_conversations(ctx.sessions_dir)
-                        today_baseline = (
-                            resolve_daily_baseline(
-                                ctx.state_db_path,
-                                now.astimezone(ctx.tz).date(),
-                                account.used,
-                            )
-                            if account is not None
-                            else None
+                        account, status, rows, today_baseline = _refresh(
+                            cfg, ctx, now=now
                         )
                         last_refresh = time.monotonic()
                         fetched_at = now_fn()
                         refreshing = False
 
-                    ui = _drain_keys(key_queue, ui)
+                    today = now.astimezone(ctx.tz).date()
+                    ui = _drain_keys(key_queue, ui, leave, today)
                     if ui.quit:
                         break
 
@@ -237,7 +281,7 @@ def run_live(
                             cfg,
                             now=now,
                             extras=PaceExtras(
-                                holidays=ctx.holidays,
+                                absences=leave.absences(),
                                 today_baseline=today_baseline,
                                 tz=ctx.tz,
                             ),
@@ -253,6 +297,7 @@ def run_live(
                         pace,
                         snap_time,
                         today_flagged=today_flagged,
+                        leave_month=leave.month(ui.leave_cursor, today),
                     )
                     seconds_until_refresh = max(
                         0.0, cfg.refresh_seconds - (time.monotonic() - last_refresh)
@@ -279,15 +324,37 @@ def run_live(
         _restore_termios(fd, saved_termios)
 
 
+def _refresh(
+    cfg: AppConfig, ctx: RunContext, *, now: datetime
+) -> tuple[AccountInfo | None, AccountStatus, list[ConversationRow], float | None]:
+    """Fetch the account, reload local sessions, and resolve today's baseline."""
+    account, status = resolve_account(cfg, ctx, now=now)
+    rows = load_conversations(ctx.sessions_dir)
+    baseline = (
+        resolve_daily_baseline(
+            ctx.state_db_path, now.astimezone(ctx.tz).date(), account.used
+        )
+        if account is not None
+        else None
+    )
+    return account, status, rows, baseline
+
+
 def _due(last: float, monotonic: float, interval: float) -> bool:
     """Whether a cadence last run at `last` is due again at `monotonic`."""
     return last == 0.0 or monotonic - last >= interval
 
 
-def _drain_keys(key_queue: queue.Queue[str], ui: LiveState) -> LiveState:
-    """Apply every queued keypress to ui; the most recent state wins."""
+def _drain_keys(
+    key_queue: queue.Queue[str], ui: LiveState, leave: LeaveSession, today: date
+) -> LiveState:
+    """Apply every queued keypress to ui and leave; the most recent state wins."""
     while not key_queue.empty():
-        ui = apply_key(ui, key_queue.get_nowait())
+        key = key_queue.get_nowait()
+        target = leave_toggle_target(ui, key)
+        if target is not None:
+            leave.toggle(target)
+        ui = apply_key(ui, key, today=today)
     return ui
 
 
@@ -416,6 +483,7 @@ def _pace_dict(pace: PaceInfo | None) -> dict[str, object] | None:
         ),
         "non_working_today": pace.non_working_today,
         "holidays_available": pace.holidays_available,
+        "absent_today": pace.absent_today,
     }
 
 

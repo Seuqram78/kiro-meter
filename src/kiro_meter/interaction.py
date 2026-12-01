@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import calendar
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
 import readchar
@@ -11,6 +13,7 @@ from kiro_meter.db import FULL_NESTING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import date
 
 _MIN_NESTING = 1
 # Terminals in "application cursor keys" mode (DECCKM) - common behind SSH
@@ -25,6 +28,26 @@ _NESTING_DELTA = {
     readchar.key.RIGHT: 1,
     "\x1bOC": 1,
 }
+
+_DAYS_PER_WEEK = 7
+_MONTHS_PER_YEAR = 12
+_LEAVE_KEY = "v"
+_TOGGLE_KEY = " "
+_QUIT_KEYS = frozenset({"q", readchar.key.CTRL_C})
+# Inside the leave panel the arrows walk the calendar grid: left/right one
+# day, up/down one week (both SS3 and CSI forms, as for the main view).
+_CURSOR_DAYS = {
+    readchar.key.LEFT: -1,
+    "\x1bOD": -1,
+    readchar.key.RIGHT: 1,
+    "\x1bOC": 1,
+    readchar.key.UP: -_DAYS_PER_WEEK,
+    "\x1bOA": -_DAYS_PER_WEEK,
+    readchar.key.DOWN: _DAYS_PER_WEEK,
+    "\x1bOB": _DAYS_PER_WEEK,
+}
+_CURSOR_MONTHS = {"[": -1, "]": 1}
+_CLOSE_KEYS = frozenset({_LEAVE_KEY, readchar.key.ESC})
 
 TableSort = Literal["cr_desc", "cr_asc", "folder_asc", "folder_desc"]
 """Active sort order for the usage table.
@@ -60,6 +83,8 @@ class LiveState:
     quit: bool = False
     sort: TableSort = "cr_desc"
     by_model: bool = False
+    leave_cursor: date | None = None
+    """The date selected in the leave panel, or None while it is closed."""
 
 
 # Keys whose effect doesn't depend on a delta, one transform each.
@@ -72,8 +97,12 @@ _KEY_TRANSFORM: dict[str, Callable[[LiveState], LiveState]] = {
 }
 
 
-def apply_key(state: LiveState, key: str) -> LiveState:
+def apply_key(state: LiveState, key: str, *, today: date | None = None) -> LiveState:
     """Map one keypress to a new state.
+
+    ``v`` opens the leave panel on ``today`` (it is ignored when ``today`` is
+    not given); while the panel is open, keys drive its calendar cursor
+    instead of the main view (see ``_apply_leave_key``).
 
     Only enforces the static invariants (``scroll >= 0``, ``nesting >= 1``);
     clamping nesting to what the current data actually supports is
@@ -86,6 +115,10 @@ def apply_key(state: LiveState, key: str) -> LiveState:
     folder loses the scroll position every press - taken for consistency
     across all three.
     """
+    if state.leave_cursor is not None:
+        return _apply_leave_key(state, key)
+    if key == _LEAVE_KEY and today is not None:
+        return replace(state, leave_cursor=today)
     if key in _SCROLL_DELTA:
         return replace(state, scroll=max(0, state.scroll + _SCROLL_DELTA[key]))
     if key in _NESTING_DELTA:
@@ -103,3 +136,40 @@ def normalize(state: LiveState, *, max_nesting: int) -> LiveState:
     """
     bound = max(max_nesting, _MIN_NESTING)
     return replace(state, nesting=max(_MIN_NESTING, min(state.nesting, bound)))
+
+
+def leave_toggle_target(state: LiveState, key: str) -> date | None:
+    """The date a keypress asks to toggle as leave, if any.
+
+    Kept apart from ``apply_key`` because toggling changes saved leave, which
+    the caller owns; this only says which date the user picked.
+    """
+    if state.leave_cursor is not None and key == _TOGGLE_KEY:
+        return state.leave_cursor
+    return None
+
+
+def _apply_leave_key(state: LiveState, key: str) -> LiveState:
+    """Move the leave cursor, close the panel, or quit."""
+    cursor = state.leave_cursor
+    if cursor is None:
+        return state
+    if key in _QUIT_KEYS:
+        return replace(state, quit=True)
+    if key in _CLOSE_KEYS:
+        return replace(state, leave_cursor=None)
+    if key in _CURSOR_DAYS:
+        moved = cursor + timedelta(days=_CURSOR_DAYS[key])
+        return replace(state, leave_cursor=moved)
+    if key in _CURSOR_MONTHS:
+        return replace(state, leave_cursor=_shift_month(cursor, _CURSOR_MONTHS[key]))
+    return state
+
+
+def _shift_month(day: date, months: int) -> date:
+    """Move ``day`` by whole months, clamping to the target month's last day."""
+    index = day.year * _MONTHS_PER_YEAR + day.month - 1 + months
+    year, month = divmod(index, _MONTHS_PER_YEAR)
+    month += 1
+    last = calendar.monthrange(year, month)[1]
+    return day.replace(year=year, month=month, day=min(day.day, last))
