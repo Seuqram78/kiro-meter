@@ -29,4 +29,8 @@ echo "=== Dependency Vulnerability Audit ==="
 # --no-emit-project: the project itself exports as an editable install, which
 # has no single file to hash and so cannot satisfy --require-hashes. Auditing
 # wants the pinned dependency set anyway, not the project.
-uv run pip-audit --require-hashes -r <(uv export --no-dev --no-emit-project)
+# --disable-pip: uv already resolved and hashed every pin, so pip-audit has
+# nothing to resolve. Without it, pip-audit builds a throwaway venv with
+# ensurepip, which fails on interpreters that lack it (e.g. Debian's python3).
+uv run pip-audit --require-hashes --disable-pip \
+    -r <(uv export --no-dev --no-emit-project)
